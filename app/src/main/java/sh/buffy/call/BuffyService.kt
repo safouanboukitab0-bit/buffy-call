@@ -106,7 +106,7 @@ class BuffyService : Service() {
         val b = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
             Notification.Builder(this, CH_CALL) else Notification.Builder(this)
         val open = PendingIntent.getActivity(
-            this, 1, Intent(this, MainActivity::class.java),
+            this, 1, Intent(this, MainActivity::class.java).putExtra("callText", text),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
         val stop = PendingIntent.getService(
@@ -121,8 +121,20 @@ class BuffyService : Service() {
             .addAction(Notification.Action.Builder(null, "سكت", stop).build())
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             b.setCategory(Notification.CATEGORY_CALL)
+            b.setFullScreenIntent(open, true)
         }
         nm.notify(CALL_ID, b.build())
+    }
+
+    private fun openCallScreen(msg: String) {
+        try {
+            val i = Intent(this, MainActivity::class.java)
+                .putExtra("callText", msg)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            startActivity(i)
+        } catch (e: Exception) {
+            Log.w(TAG, "open screen: ${e.message}")
+        }
     }
 
     private fun loop() {
@@ -172,6 +184,7 @@ class BuffyService : Service() {
         }
         lastText = "$title: $msg"
         if (loud) {
+            openCallScreen(msg)
             callNotification(title, msg)
             ring()
             speak(msg)
