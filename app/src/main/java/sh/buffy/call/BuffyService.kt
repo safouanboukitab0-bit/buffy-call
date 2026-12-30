@@ -21,7 +21,6 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.util.Locale
 
-// Listens to the ntfy topic and rings like a call when Buffy sends a loud message.
 class BuffyService : Service() {
 
     private var running = false
@@ -183,7 +182,13 @@ class BuffyService : Service() {
             }
         }
         lastText = "$title: $msg"
-        if (loud) {
+        if (!loud) return
+        if (callMode) {
+            // in a call: answer by voice only, no ring, no full screen
+            seq += 1
+            lastReply = msg
+            speak(msg)
+        } else {
             openCallScreen(msg)
             callNotification(title, msg)
             ring()
@@ -240,6 +245,9 @@ class BuffyService : Service() {
         const val STREAM_URL = "https://ntfy.sh/fanash-buffy-93k7/json"
 
         @Volatile var lastText: String = ""
+        @Volatile var callMode: Boolean = false
+        @Volatile var seq: Int = 0
+        @Volatile var lastReply: String = ""
         private var lastId: String = ""
     }
 }
