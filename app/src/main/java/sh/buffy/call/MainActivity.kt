@@ -201,16 +201,12 @@ class MainActivity : AppCompatActivity() {
                 runOnUiThread { heard.text = "ما فهمتش الصوت" }
                 return
             }
-            runOnUiThread { heard.text = "نتا: " + text }
-            val ans = postJson("/chat", JSONObject().put("message", text).toString())
-            val reply = ans.optString("reply")
             runOnUiThread {
-                heard.text = "نتا: " + text + "\nبفي: " + reply
-                try {
-                    tts?.speak(reply, TextToSpeech.QUEUE_FLUSH, null, "buffy")
-                } catch (_: Exception) {
-                }
+                heard.text = "نتا: " + text
+                status.text = "صيفطت لبفي..."
             }
+            postNtfy(text)
+            runOnUiThread { status.text = "تسنى جواب بفي..." }
         } catch (e: Exception) {
             runOnUiThread { heard.text = "مشكل فالكونطاكسيون: ${e.message}" }
         }
@@ -228,6 +224,19 @@ class MainActivity : AppCompatActivity() {
         c.outputStream.use { it.write(body.toByteArray()) }
         val txt = c.inputStream.bufferedReader().use { it.readText() }
         return JSONObject(txt)
+    }
+
+    private fun postNtfy(text: String) {
+        val c = (URL("https://ntfy.sh/" + REPLY_TOPIC).openConnection() as HttpURLConnection).apply {
+            connectTimeout = 20000
+            readTimeout = 30000
+            requestMethod = "POST"
+            doOutput = true
+            setRequestProperty("Title", "فناش")
+            setRequestProperty("Tags", "speech_balloon")
+        }
+        c.outputStream.use { it.write(text.toByteArray(Charsets.UTF_8)) }
+        c.inputStream.use { it.readBytes() }
     }
 
     private fun tick() {
@@ -253,5 +262,6 @@ class MainActivity : AppCompatActivity() {
     companion object {
         const val CLOUD = "https://viking-cloud-w365zi.freebuff.site"
         const val TOKEN = "vk_536fa66cbc131ca663d587640d39a3e9"
+        const val REPLY_TOPIC = "fanash-buffy-reply"
     }
 }
