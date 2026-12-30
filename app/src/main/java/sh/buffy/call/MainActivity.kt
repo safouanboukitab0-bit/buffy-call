@@ -4,26 +4,48 @@ import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.media.MediaRecorder
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.speech.tts.TextToSpeech
+import android.util.Base64
 import android.view.Gravity
+import android.view.MotionEvent
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import org.json.JSONObject
+import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.Locale
 
 class MainActivity : AppCompatActivity() {
     private lateinit var status: TextView
     private lateinit var callText: TextView
+    private lateinit var heard: TextView
     private lateinit var stopRing: Button
     private val handler = Handler(Looper.getMainLooper())
+    private var recorder: MediaRecorder? = null
+    private var recFile: File? = null
+    private var tts: TextToSpeech? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        tts = TextToSpeech(this) { st ->
+            if (st == TextToSpeech.SUCCESS) {
+                val res = tts?.setLanguage(Locale("ar"))
+                if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) {
+                    tts?.setLanguage(Locale.getDefault())
+                }
+                tts?.setSpeechRate(0.95f)
+            }
+        }
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(48, 96, 48, 48)
@@ -39,6 +61,12 @@ class MainActivity : AppCompatActivity() {
             gravity = Gravity.CENTER
             setPadding(0, 32, 0, 32)
         }
+        heard = TextView(this).apply {
+            text = ""
+            textSize = 18f
+            gravity = Gravity.CENTER
+            setPadding(0, 16, 0, 24)
+        }
         stopRing = Button(this).apply {
             text = "سكت"
             textSize = 26f
@@ -47,10 +75,30 @@ class MainActivity : AppCompatActivity() {
             setTextColor(Color.WHITE)
             setOnClickListener { stopRinging() }
         }
+        val talk = Button(this).apply {
+            text = "ور وبالهدرة (دوي)"
+            textSize = 20f
+            setOnTouchListener { v, e ->
+                when (e.action) {
+                    MotionEvent.ACTION_DOWN -> {
+                        v.isPressed = true
+                        startRec()
+                        heard.text = "كنسمعك..."
+                        true
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        v.isPressed = false
+                        stopRec()
+                        true
+                    }
+                    else -> false
+                }
+            }
+        }
         status = TextView(this).apply {
             text = "المراقبة واقفة"
             textSize = 18f
-            setPadding(0, 32, 0, 32)
+            setPadding(0, 24, 0, 16)
         }
         val start = Button(this).apply {
             text = "شعل المراقبة"
@@ -70,6 +118,8 @@ class MainActivity : AppCompatActivity() {
         root.addView(title)
         root.addView(callText)
         root.addView(stopRing)
+        root.addView(heard)
+        root.addView(talk)
         root.addView(status)
         root.addView(start)
         root.addView(stop)
@@ -98,6 +148,88 @@ class MainActivity : AppCompatActivity() {
         stopRing.visibility = Button.GONE
     }
 
+    private fun startRec() {
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.RECORD_AUDIO), 2)
+            return
+        }
+        try {
+            stopRinging()
+            val f = File(cacheDir, "rec.m4a")
+            recFile = f
+            recorder = MediaRecorder().apply {
+                setAudioSource(MediaRecorder.AudioSource.MIC)
+                setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+                setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+                setAudioEncodingBitRate(64000)
+                setAudioSamplingRate(16000)
+                setOutputFile(f.absolutePath)
+                prepare()
+                start()
+            }
+        } catch (e: Exception) {
+            heard.text = "ما قدرتش نسجل: ${e.message}"
+            recorder = null
+        }
+    }
+
+    private fun stopRec() {
+        val r = recorder ?: return
+        recorder = null
+        try {
+            r.stop()
+        } catch (_: Exception) {
+        }
+        try {
+            r.release()
+        } catch (_: Exception) {
+        }
+        val f = recFile ?: return
+        if (!f.exists() || f.length() < 1200) {
+            heard.text = "ما سمعتش شي حاجة"
+            return
+        }
+        Thread { sendVoice(f) }.start()
+    }
+
+    private fun sendVoice(f: File) {
+        try {
+            val b64 = Base64.encodeToString(f.readBytes(), Base64.NO_WRAP)
+            val tr = postJson("/transcribe", JSONObject().put("audio_base64", b64).put("audio_mime", "audio/m4a").toString())
+            val text = tr.optString("text").ifEmpty { tr.optString("transcript") }
+            if (text.isEmpty()) {
+                runOnUiThread { heard.text = "ما فهمتش الصوت" }
+                return
+            }
+            runOnUiThread { heard.text = "نتا: " + text }
+            val ans = postJson("/chat", JSONObject().put("message", text).toString())
+            val reply = ans.optString("reply")
+            runOnUiThread {
+                heard.text = "نتا: " + text + "\nبفي: " + reply
+                try {
+                    tts?.speak(reply, TextToSpeech.QUEUE_FLUSH, null, "buffy")
+                } catch (_: Exception) {
+                }
+            }
+        } catch (e: Exception) {
+            runOnUiThread { heard.text = "مشكل فالكونطاكسيون: ${e.message}" }
+        }
+    }
+
+    private fun postJson(path: String, body: String): JSONObject {
+        val c = (URL(CLOUD + path).openConnection() as HttpURLConnection).apply {
+            connectTimeout = 20000
+            readTimeout = 60000
+            requestMethod = "POST"
+            doOutput = true
+            setRequestProperty("Content-Type", "application/json")
+            setRequestProperty("X-Token", TOKEN)
+        }
+        c.outputStream.use { it.write(body.toByteArray()) }
+        val txt = c.inputStream.bufferedReader().use { it.readText() }
+        return JSONObject(txt)
+    }
+
     private fun tick() {
         val t = BuffyService.lastText
         if (t.isNotEmpty() && callText.text.isEmpty()) status.text = "آخر رسالة:\n$t"
@@ -114,6 +246,12 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         handler.removeCallbacksAndMessages(null)
+        tts?.shutdown()
         super.onDestroy()
+    }
+
+    companion object {
+        const val CLOUD = "https://viking-cloud-w365zi.freebuff.site"
+        const val TOKEN = "vk_536fa66cbc131ca663d587640d39a3e9"
     }
 }
