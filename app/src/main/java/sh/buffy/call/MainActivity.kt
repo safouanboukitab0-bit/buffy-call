@@ -9,6 +9,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.speech.tts.TextToSpeech
 import android.util.Base64
 import android.view.Gravity
@@ -30,10 +31,13 @@ class MainActivity : AppCompatActivity() {
     private lateinit var callText: TextView
     private lateinit var heard: TextView
     private lateinit var stopRing: Button
+    private lateinit var talk: Button
+    private lateinit var callBtn: Button
     private val handler = Handler(Looper.getMainLooper())
     private var recorder: MediaRecorder? = null
     private var recFile: File? = null
     private var tts: TextToSpeech? = null
+    @Volatile private var inCall = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -67,6 +71,13 @@ class MainActivity : AppCompatActivity() {
             gravity = Gravity.CENTER
             setPadding(0, 16, 0, 24)
         }
+        callBtn = Button(this).apply {
+            text = "بدا المكالمة"
+            textSize = 22f
+            setBackgroundColor(Color.rgb(40, 120, 70))
+            setTextColor(Color.WHITE)
+            setOnClickListener { toggleCall() }
+        }
         stopRing = Button(this).apply {
             text = "سكت"
             textSize = 26f
@@ -75,7 +86,7 @@ class MainActivity : AppCompatActivity() {
             setTextColor(Color.WHITE)
             setOnClickListener { stopRinging() }
         }
-        val talk = Button(this).apply {
+        talk = Button(this).apply {
             text = "ور وبالهدرة (دوي)"
             textSize = 20f
             setOnTouchListener { v, e ->
@@ -119,6 +130,7 @@ class MainActivity : AppCompatActivity() {
         root.addView(callText)
         root.addView(stopRing)
         root.addView(heard)
+        root.addView(callBtn)
         root.addView(talk)
         root.addView(status)
         root.addView(start)
@@ -146,6 +158,96 @@ class MainActivity : AppCompatActivity() {
         startService(Intent(this, BuffyService::class.java).setAction(BuffyService.ACTION_STOP))
         callText.text = ""
         stopRing.visibility = Button.GONE
+    }
+
+    private fun askPerm(p: String, code: Int) {
+        if (ContextCompat.checkSelfPermission(this, p) != PackageManager.PERMISSION_GRANTED) {
+            ActivityCompat.requestPermissions(this, arrayOf(p), code)
+        }
+    }
+
+    private fun toggleCall() {
+        if (inCall) {
+            inCall = false
+            BuffyService.callMode = false
+            callBtn.text = "بدا المكالمة"
+            callBtn.setBackgroundColor(Color.rgb(40, 120, 70))
+            heard.text = ""
+            return
+        }
+        askPerm(Manifest.permission.RECORD_AUDIO, 2)
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) return
+        askPermission()
+        ContextCompat.startForegroundService(this@MainActivity, Intent(this@MainActivity, BuffyService::class.java))
+        inCall = true
+        BuffyService.callMode = true
+        callBtn.text = "وقف المكالمة"
+        callBtn.setBackgroundColor(Color.RED)
+        heard.text = "هضر، أنا نسمع..."
+        Thread { callLoop() }.start()
+    }
+
+    private fun callLoop() {
+        while (inCall) {
+            val f = recordUtterance()
+            if (f == null) continue
+            val before = BuffyService.seq
+            runOnUiThread { heard.text = "نبعت..." }
+            val ok = sendVoice(f)
+            if (!ok) continue
+            runOnUiThread { heard.text = "كنتسنى جواب بفي..." }
+            var waited = 0
+            while (inCall && BuffyService.seq == before && waited < 30000) {
+                Thread.sleep(200)
+                waited += 200
+            }
+            if (BuffyService.seq != before) {
+                val r = BuffyService.lastReply
+                runOnUiThread { heard.text = "بفي: " + r }
+            } else {
+                runOnUiThread { heard.text = "ما وصلش جواب" }
+            }
+            // let the spoken answer finish before listening again
+            Thread.sleep(1500)
+        }
+    }
+
+    private fun recordUtterance(): File? {
+        val f = File(cacheDir, "rec.m4a")
+        var r: MediaRecorder? = null
+        try {
+            r = MediaRecorder().apply {
+                setAudioSource(MediaRecorder.AudioSource.MIC)
+                setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+                setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+                setAudioEncodingBitRate(64000)
+                setAudioSamplingRate(16000)
+                setOutputFile(f.absolutePath)
+                prepare()
+                start()
+            }
+        } catch (e: Exception) {
+            runOnUiThread { heard.text = "الميكرو ما خدمش: ${e.message}" }
+            inCall = false
+            return null
+        }
+        var started = false
+        var silence = 0
+        val t0 = SystemClock.elapsedRealtime()
+        while (inCall && SystemClock.elapsedRealtime() - t0 < 15000) {
+            Thread.sleep(80)
+            val amp = try { r.maxAmplitude } catch (_: Exception) { 0 }
+            if (amp > 2000) {
+                started = true
+                silence = 0
+            } else if (started) {
+                silence += 80
+                if (silence > 1200) break
+            }
+        }
+        try { r.stop() } catch (_: Exception) {}
+        try { r.release() } catch (_: Exception) {}
+        return if (started && f.exists() && f.length() > 1500) f else null
     }
 
     private fun startRec() {
@@ -189,10 +291,12 @@ class MainActivity : AppCompatActivity() {
             heard.text = "ما سمعتش شي حاجة"
             return
         }
-        Thread { sendVoice(f) }.start()
+        Thread {
+            if (sendVoice(f)) runOnUiThread { status.text = "تسنى جواب بفي..." }
+        }.start()
     }
 
-    private fun sendVoice(f: File) {
+    private fun sendVoice(f: File): Boolean {
         try {
             val b64 = Base64.encodeToString(f.readBytes(), Base64.NO_WRAP)
             val body = JSONObject()
@@ -204,16 +308,14 @@ class MainActivity : AppCompatActivity() {
             val text = tr.optString("text").ifEmpty { tr.optString("transcript") }
             if (text.isEmpty()) {
                 runOnUiThread { heard.text = "ما فهمتش الصوت" }
-                return
+                return false
             }
-            runOnUiThread {
-                heard.text = "نتا: " + text
-                status.text = "صيفطت لبفي..."
-            }
+            runOnUiThread { heard.text = "نتا: " + text }
             postNtfy(text)
-            runOnUiThread { status.text = "تسنى جواب بفي..." }
+            return true
         } catch (e: Exception) {
             runOnUiThread { heard.text = "مشكل فالكونطاكسيون: ${e.message}" }
+            return false
         }
     }
 
@@ -251,14 +353,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun askPermission() {
-        if (Build.VERSION.SDK_INT >= 33 &&
-            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-        ) {
-            ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
-        }
+        if (Build.VERSION.SDK_INT >= 33) askPerm(Manifest.permission.POST_NOTIFICATIONS, 1)
     }
 
     override fun onDestroy() {
+        inCall = false
+        BuffyService.callMode = false
         handler.removeCallbacksAndMessages(null)
         tts?.shutdown()
         super.onDestroy()
